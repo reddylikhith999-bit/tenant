@@ -1,31 +1,25 @@
-
-# Virtual environments & uv cache
+# Virtual environment
 .venv/
-__pycache__/
-*.py[cod]
-*$py.class
-.uv/
+venv/
 
-# Environment & secrets
+# Environment variables and API keys
 .env
 .env.*
-!.env.example
 
-# Runtime logs & local Streamlit state
-logs/
-*.log
-.streamlit/
+# Python cache
+__pycache__/
+*.py[cod]
 
-# Local vector DB / index artifacts
-tenancy_qdrant.db/
-tenancy_qdrant.db.zip
-qdrant_storage/
-
-# Allow Qdrant ZIP backup inside Data
-!Data/tenancy_qdrant.db.zip
-
-# OS & editor junk
-.DS_Store
-Thumbs.db
+# IDE files
 .vscode/
-.idea/
+
+# Logs
+*.log
+
+# Local database
+Data/tenancy_qdrant.db
+Data/tenancy_qdrant.db.zip
+
+# Model cache
+.cache/
+
