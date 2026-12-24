@@ -1,3 +1,4 @@
+
 # Virtual environments & uv cache
 .venv/
 __pycache__/
@@ -15,10 +16,13 @@ logs/
 *.log
 .streamlit/
 
-# Local vector DB / index artifacts (rebuilt locally or stored outside repo)
+# Local vector DB / index artifacts
 tenancy_qdrant.db/
 tenancy_qdrant.db.zip
 qdrant_storage/
+
+# Allow Qdrant ZIP backup inside Data
+!Data/tenancy_qdrant.db.zip
 
 # OS & editor junk
 .DS_Store
