@@ -1,0 +1,27 @@
+# Virtual environments & uv cache
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.uv/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Runtime logs & local Streamlit state
+logs/
+*.log
+.streamlit/
+
+# Local vector DB / index artifacts (rebuilt locally or stored outside repo)
+tenancy_qdrant.db/
+tenancy_qdrant.db.zip
+qdrant_storage/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
