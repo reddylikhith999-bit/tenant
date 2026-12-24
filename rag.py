@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from functools import lru_cache
 from typing import Any
 
@@ -29,16 +29,12 @@ COLLECTION_NAME = "tenancy_act"
 
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 
-# Retrieve 40 candidates from Qdrant
 RETRIEVAL_CANDIDATES = 40
 
-# Minimum semantic similarity
 MINIMUM_SIMILARITY = 0.30
 
-# Final number of chunks sent to Gemini
 FINAL_TOP_K = 10
 
-# Gemini settings
 GEMINI_TEMPERATURE = 0.3
 
 GEMINI_MAX_OUTPUT_TOKENS = 4096
@@ -58,7 +54,6 @@ GEMINI_MODEL = os.getenv(
 
 def get_gemini_api_key() -> str:
 
-    # First check environment variables
     api_key = os.getenv(
         "GEMINI_API_KEY",
         ""
@@ -67,8 +62,9 @@ def get_gemini_api_key() -> str:
     if api_key:
         return api_key
 
-    # Then check Streamlit Cloud Secrets
+    # Streamlit Cloud Secrets
     try:
+
         import streamlit as st
 
         api_key = str(
@@ -90,10 +86,21 @@ def get_gemini_api_key() -> str:
 
 def ensure_database_exists() -> None:
 
-    if DB_DIR_PATH.is_dir():
+    required_files = [
+        DB_DIR_PATH / "meta.json",
+        DB_DIR_PATH / "collection" / "tenancy_act" / "storage.sqlite"
+    ]
+
+    # Check whether database already exists
+    if (
+        DB_DIR_PATH.is_dir()
+        and all(file.is_file() for file in required_files)
+    ):
+
         print("Qdrant database already exists.")
         return
 
+    # Check backup ZIP
     if not DB_ZIP_PATH.is_file():
 
         raise FileNotFoundError(
@@ -101,43 +108,129 @@ def ensure_database_exists() -> None:
             f"Backup not found: {DB_ZIP_PATH}"
         )
 
-    print("Qdrant database not found.")
-    print("Extracting ZIP backup...")
+    print("Qdrant database not found or incomplete.")
+    print("Checking ZIP backup...")
 
     DATA_DIR.mkdir(
         parents=True,
         exist_ok=True
     )
 
-    with zipfile.ZipFile(
-        DB_ZIP_PATH,
-        "r"
-    ) as zip_ref:
+    DB_DIR_PATH.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
-        for member in zip_ref.infolist():
+    try:
 
-            target = (
-                DATA_DIR / member.filename
-            ).resolve()
+        with zipfile.ZipFile(
+            DB_ZIP_PATH,
+            "r"
+        ) as zip_ref:
 
-            if not target.is_relative_to(
-                DATA_DIR.resolve()
-            ):
+            archive_files = zip_ref.namelist()
+
+            # Validate meta.json
+            if "meta.json" not in archive_files:
 
                 raise ValueError(
-                    "Unsafe path detected in ZIP archive."
+                    "Invalid Qdrant ZIP: meta.json not found."
                 )
 
-        zip_ref.extractall(DATA_DIR)
+            # IMPORTANT:
+            # The ZIP may not contain a separate
+            # collection/ directory entry.
+            # Check for files beginning with collection/.
 
-    if not DB_DIR_PATH.is_dir():
+            has_collection = any(
+                name.startswith("collection/")
+                for name in archive_files
+            )
 
-        raise FileNotFoundError(
-            "Qdrant database extraction failed. "
-            "Check the internal ZIP folder structure."
+            if not has_collection:
+
+                raise ValueError(
+                    "Invalid Qdrant ZIP: collection files not found."
+                )
+
+            # Validate actual collection database
+            required_zip_file = (
+                "collection/tenancy_act/storage.sqlite"
+            )
+
+            if required_zip_file not in archive_files:
+
+                raise ValueError(
+                    "Invalid Qdrant ZIP: storage.sqlite not found."
+                )
+
+            # Validate archive integrity
+            bad_file = zip_ref.testzip()
+
+            if bad_file is not None:
+
+                raise ValueError(
+                    f"Corrupted ZIP member: {bad_file}"
+                )
+
+            # Protect against ZIP path traversal
+            database_root = DB_DIR_PATH.resolve()
+
+            for member in zip_ref.infolist():
+
+                member_path = PurePosixPath(
+                    member.filename
+                )
+
+                # Reject absolute paths and traversal
+                if (
+                    member_path.is_absolute()
+                    or ".." in member_path.parts
+                    or "\\" in member.filename
+                    or ":" in member.filename
+                ):
+
+                    raise ValueError(
+                        f"Unsafe ZIP path: {member.filename}"
+                    )
+
+                target = (
+                    DB_DIR_PATH / Path(*member_path.parts)
+                ).resolve()
+
+                if not target.is_relative_to(
+                    database_root
+                ):
+
+                    raise ValueError(
+                        "Unsafe path detected in ZIP archive."
+                    )
+
+            print("ZIP structure validated.")
+
+            # Extract directly into the Qdrant database folder
+            zip_ref.extractall(
+                DB_DIR_PATH
+            )
+
+        # Verify extraction
+        for file in required_files:
+
+            if not file.is_file():
+
+                raise FileNotFoundError(
+                    f"Database extraction incomplete: {file}"
+                )
+
+        print(
+            "Qdrant database extracted successfully."
         )
 
-    print("Database extracted successfully.")
+    except Exception as exc:
+
+        raise RuntimeError(
+            f"Qdrant database extraction failed: {exc}"
+        ) from exc
 
 
 # =========================================
@@ -186,7 +279,7 @@ def get_qdrant_client():
 
         raise ValueError(
             f"Collection '{COLLECTION_NAME}' not found. "
-            "Please check your build.py and database backup."
+            "Please check build.py and your database backup."
         )
 
     print("Qdrant connected successfully.")
@@ -402,15 +495,11 @@ def retrieve_chunks(
 
         })
 
-    # IMPORTANT: The append loop ends here.
-    # The print statement must not be joined to the dictionary.
-
     print(
         f"Retrieved {len(retrieved_chunks)} candidate chunks."
     )
 
     # Remove duplicate chunks
-
     retrieved_chunks = remove_duplicate_chunks(
         retrieved_chunks
     )
@@ -421,7 +510,6 @@ def retrieve_chunks(
     )
 
     # Calculate combined relevance score
-
     for chunk in retrieved_chunks:
 
         semantic_score = chunk["score"]
@@ -436,22 +524,18 @@ def retrieve_chunks(
             + 0.15 * keyword_score
         )
 
-    # Rank by combined score
-
+    # Rank by combined relevance
     retrieved_chunks.sort(
         key=lambda item: item["final_score"],
         reverse=True
     )
 
     # Filter low semantic similarity results
-
     retrieved_chunks = [
         chunk
         for chunk in retrieved_chunks
         if chunk["score"] >= MINIMUM_SIMILARITY
     ]
-
-    # Select final chunks
 
     final_chunks = retrieved_chunks[:top_k]
 
@@ -496,7 +580,6 @@ def generate_answer(
     )
 
     # Prepare retrieved document context
-
     context_parts = []
 
     for idx, chunk in enumerate(
@@ -521,7 +604,6 @@ Document content:
     )
 
     # Detailed legal answer prompt
-
     prompt = f"""
 You are an advanced AI legal research assistant
 specialized in India's Model Tenancy Act, 2021.
@@ -824,4 +906,3 @@ if __name__ == "__main__":
         close_qdrant()
 
         print("\nChatbot stopped.")
-
