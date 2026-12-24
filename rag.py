@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import os
 import re
+import time
+import random
 import zipfile
+
 from pathlib import Path, PurePosixPath
 from functools import lru_cache
 from typing import Any
@@ -39,8 +42,21 @@ GEMINI_TEMPERATURE = 0.3
 
 GEMINI_MAX_OUTPUT_TOKENS = 4096
 
+GEMINI_MAX_RETRIES = 4
+
+GEMINI_INITIAL_RETRY_DELAY = 2
+
+GEMINI_MAX_RETRY_DELAY = 30
+
+GEMINI_TIMEOUT = 120000
+
+
 # Load local .env without overriding cloud environment variables
-load_dotenv(BASE_DIR / ".env", override=False)
+
+load_dotenv(
+    BASE_DIR / ".env",
+    override=False
+)
 
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
@@ -63,12 +79,16 @@ def get_gemini_api_key() -> str:
         return api_key
 
     # Streamlit Cloud Secrets
+
     try:
 
         import streamlit as st
 
         api_key = str(
-            st.secrets.get("GEMINI_API_KEY", "")
+            st.secrets.get(
+                "GEMINI_API_KEY",
+                ""
+            )
         ).strip()
 
         if api_key:
@@ -92,15 +112,20 @@ def ensure_database_exists() -> None:
     ]
 
     # Check whether database already exists
+
     if (
         DB_DIR_PATH.is_dir()
-        and all(file.is_file() for file in required_files)
+        and all(
+            file.is_file()
+            for file in required_files
+        )
     ):
 
         print("Qdrant database already exists.")
         return
 
     # Check backup ZIP
+
     if not DB_ZIP_PATH.is_file():
 
         raise FileNotFoundError(
@@ -131,16 +156,14 @@ def ensure_database_exists() -> None:
             archive_files = zip_ref.namelist()
 
             # Validate meta.json
+
             if "meta.json" not in archive_files:
 
                 raise ValueError(
                     "Invalid Qdrant ZIP: meta.json not found."
                 )
 
-            # IMPORTANT:
-            # The ZIP may not contain a separate
-            # collection/ directory entry.
-            # Check for files beginning with collection/.
+            # Validate collection folder
 
             has_collection = any(
                 name.startswith("collection/")
@@ -153,7 +176,8 @@ def ensure_database_exists() -> None:
                     "Invalid Qdrant ZIP: collection files not found."
                 )
 
-            # Validate actual collection database
+            # Validate collection database
+
             required_zip_file = (
                 "collection/tenancy_act/storage.sqlite"
             )
@@ -164,7 +188,8 @@ def ensure_database_exists() -> None:
                     "Invalid Qdrant ZIP: storage.sqlite not found."
                 )
 
-            # Validate archive integrity
+            # Validate ZIP integrity
+
             bad_file = zip_ref.testzip()
 
             if bad_file is not None:
@@ -174,6 +199,7 @@ def ensure_database_exists() -> None:
                 )
 
             # Protect against ZIP path traversal
+
             database_root = DB_DIR_PATH.resolve()
 
             for member in zip_ref.infolist():
@@ -182,7 +208,6 @@ def ensure_database_exists() -> None:
                     member.filename
                 )
 
-                # Reject absolute paths and traversal
                 if (
                     member_path.is_absolute()
                     or ".." in member_path.parts
@@ -208,12 +233,14 @@ def ensure_database_exists() -> None:
 
             print("ZIP structure validated.")
 
-            # Extract directly into the Qdrant database folder
+            # Extract database
+
             zip_ref.extractall(
                 DB_DIR_PATH
             )
 
         # Verify extraction
+
         for file in required_files:
 
             if not file.is_file():
@@ -500,6 +527,7 @@ def retrieve_chunks(
     )
 
     # Remove duplicate chunks
+
     retrieved_chunks = remove_duplicate_chunks(
         retrieved_chunks
     )
@@ -510,6 +538,7 @@ def retrieve_chunks(
     )
 
     # Calculate combined relevance score
+
     for chunk in retrieved_chunks:
 
         semantic_score = chunk["score"]
@@ -525,12 +554,14 @@ def retrieve_chunks(
         )
 
     # Rank by combined relevance
+
     retrieved_chunks.sort(
         key=lambda item: item["final_score"],
         reverse=True
     )
 
     # Filter low semantic similarity results
+
     retrieved_chunks = [
         chunk
         for chunk in retrieved_chunks
@@ -547,7 +578,95 @@ def retrieve_chunks(
 
 
 # =========================================
-# 11. GENERATE DETAILED ANSWER USING GEMINI
+# 11. GEMINI ERROR HANDLING
+# =========================================
+
+def get_gemini_error_status(
+    exc: Exception
+) -> int | None:
+
+    status_code = getattr(
+        exc,
+        "code",
+        None
+    )
+
+    if status_code is None:
+
+        status_code = getattr(
+            exc,
+            "status_code",
+            None
+        )
+
+    try:
+
+        return int(status_code)
+
+    except (TypeError, ValueError):
+
+        return None
+
+
+def is_retryable_gemini_error(
+    exc: Exception
+) -> bool:
+
+    retryable_status_codes = {
+        408,
+        429,
+        500,
+        502,
+        503,
+        504
+    }
+
+    status_code = get_gemini_error_status(
+        exc
+    )
+
+    if status_code is not None:
+
+        return status_code in retryable_status_codes
+
+    # Retry temporary network failures
+
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            OSError
+        )
+    ):
+
+        return True
+
+    error_text = str(exc).lower()
+
+    retryable_messages = [
+        "503",
+        "429",
+        "500",
+        "502",
+        "504",
+        "timeout",
+        "temporarily unavailable",
+        "service unavailable",
+        "connection error",
+        "connection reset",
+        "connection refused",
+        "timed out"
+    ]
+
+    return any(
+        message in error_text
+        for message in retryable_messages
+    )
+
+
+# =========================================
+# 12. GENERATE DETAILED ANSWER USING GEMINI
 # =========================================
 
 def generate_answer(
@@ -576,10 +695,16 @@ def generate_answer(
     from google import genai
 
     client = genai.Client(
-        api_key=api_key
+        api_key=api_key,
+        http_options={
+            "timeout": GEMINI_TIMEOUT
+        }
     )
 
-    # Prepare retrieved document context
+    # =====================================
+    # PREPARE RETRIEVED DOCUMENT CONTEXT
+    # =====================================
+
     context_parts = []
 
     for idx, chunk in enumerate(
@@ -603,7 +728,10 @@ Document content:
         context_parts
     )
 
-    # Detailed legal answer prompt
+    # =====================================
+    # DETAILED LEGAL ANSWER PROMPT
+    # =====================================
+
     prompt = f"""
 You are an advanced AI legal research assistant
 specialized in India's Model Tenancy Act, 2021.
@@ -633,10 +761,9 @@ context supplied below.
 6. Include all relevant details from the sources.
 
 7. Explain the purpose and significance of
-   provisions when supported by the documents.
+   provisions when supported by documents.
 
-8. Use examples only when they illustrate
-   information supported by the documents.
+8. Use examples only when supported by sources.
 
 9. Avoid repeating the same information.
 
@@ -738,31 +865,97 @@ DETAILED ANSWER
 """
 
     print(
-        "Generating detailed answer using Gemini..."
+        f"Generating detailed answer using {GEMINI_MODEL}..."
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config={
-            "temperature": GEMINI_TEMPERATURE,
-            "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS
-        }
-    )
+    # =====================================
+    # AUTOMATIC RETRY WITH EXPONENTIAL BACKOFF
+    # =====================================
 
-    answer = response.text
+    for attempt in range(
+        GEMINI_MAX_RETRIES
+    ):
 
-    if not answer:
+        try:
 
-        raise RuntimeError(
-            "Gemini returned an empty response."
-        )
+            print(
+                f"Gemini request attempt "
+                f"{attempt + 1}/{GEMINI_MAX_RETRIES}"
+            )
 
-    return answer.strip()
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config={
+                    "temperature": GEMINI_TEMPERATURE,
+                    "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS
+                }
+            )
+
+            answer = response.text
+
+            if (
+                not answer
+                or not answer.strip()
+            ):
+
+                raise RuntimeError(
+                    "Gemini returned an empty response."
+                )
+
+            print(
+                "Gemini answer generated successfully."
+            )
+
+            return answer.strip()
+
+        except Exception as exc:
+
+            retryable = is_retryable_gemini_error(
+                exc
+            )
+
+            # Do not retry permanent errors
+
+            if not retryable:
+
+                raise
+
+            # Stop after maximum retries
+
+            if attempt == GEMINI_MAX_RETRIES - 1:
+
+                raise RuntimeError(
+                    f"Gemini API failed after "
+                    f"{GEMINI_MAX_RETRIES} attempts.\n"
+                    f"Last error: {exc}"
+                ) from exc
+
+            # Exponential backoff with jitter
+
+            wait_time = min(
+                GEMINI_INITIAL_RETRY_DELAY * (2 ** attempt),
+                GEMINI_MAX_RETRY_DELAY
+            )
+
+            wait_time += random.uniform(
+                0,
+                1
+            )
+
+            print(
+                f"Gemini temporarily unavailable.\n"
+                f"Error: {exc}\n"
+                f"Retrying in {wait_time:.1f} seconds..."
+            )
+
+            time.sleep(
+                wait_time
+            )
 
 
 # =========================================
-# 12. FALLBACK WITHOUT GEMINI
+# 13. FALLBACK WITHOUT GEMINI
 # =========================================
 
 def generate_fallback_answer(
@@ -777,7 +970,7 @@ def generate_fallback_answer(
         )
 
     answer = (
-        "Gemini generation is disabled.\n\n"
+        "Gemini generation is unavailable.\n\n"
         "Retrieved document passages:\n\n"
     )
 
@@ -795,7 +988,7 @@ def generate_fallback_answer(
 
 
 # =========================================
-# 13. MAIN RAG FUNCTION
+# 14. MAIN RAG FUNCTION
 # =========================================
 
 def answer_query(
@@ -835,7 +1028,7 @@ def answer_query(
 
 
 # =========================================
-# 14. CLOSE QDRANT CONNECTION
+# 15. CLOSE QDRANT CONNECTION
 # =========================================
 
 def close_qdrant() -> None:
@@ -852,7 +1045,7 @@ def close_qdrant() -> None:
 
 
 # =========================================
-# 15. COMMAND LINE CHATBOT
+# 16. COMMAND LINE CHATBOT
 # =========================================
 
 if __name__ == "__main__":
@@ -862,10 +1055,28 @@ if __name__ == "__main__":
     print("===================================")
 
     print("Model:", GEMINI_MODEL)
+
     print("Embedding:", EMBEDDING_MODEL)
-    print("Retrieval candidates:", RETRIEVAL_CANDIDATES)
-    print("Final chunks:", FINAL_TOP_K)
-    print("Maximum output tokens:", GEMINI_MAX_OUTPUT_TOKENS)
+
+    print(
+        "Retrieval candidates:",
+        RETRIEVAL_CANDIDATES
+    )
+
+    print(
+        "Final chunks:",
+        FINAL_TOP_K
+    )
+
+    print(
+        "Maximum output tokens:",
+        GEMINI_MAX_OUTPUT_TOKENS
+    )
+
+    print(
+        "Maximum Gemini retries:",
+        GEMINI_MAX_RETRIES
+    )
 
     print("\nType 'exit' to stop.\n")
 
@@ -873,9 +1084,15 @@ if __name__ == "__main__":
 
         while True:
 
-            question = input("You: ").strip()
+            question = input(
+                "You: "
+            ).strip()
 
-            if question.lower() in ("exit", "quit"):
+            if question.lower() in (
+                "exit",
+                "quit"
+            ):
+
                 break
 
             if not question:
@@ -891,7 +1108,9 @@ if __name__ == "__main__":
 
                 print("\nAssistant:\n")
 
-                print(result["answer"])
+                print(
+                    result["answer"]
+                )
 
                 print("\n" + "=" * 60)
 
