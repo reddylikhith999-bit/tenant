@@ -1,6 +1,5 @@
 [server]
 headless = true
-port = 8601
 
 [browser]
 gatherUsageStats = false
